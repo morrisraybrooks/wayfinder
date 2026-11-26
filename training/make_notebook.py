@@ -66,7 +66,7 @@ else:
     model = YOLO('yolo11n.pt')   # starts from an AI that already knows everyday objects
     model.train(data=f'{DS}/data.yaml', epochs=40, imgsz=640, batch=32, workers=2, patience=10,
                 project=f'{SAVE}/runs', name='fallrisk', exist_ok=True, plots=True)
-open(done, 'w').write('finished\n')
+open(done, 'w').write('finished\\n')
 """),
 md("## 5. How well did it learn? (per item; higher is better, 1.0 = perfect)"),
 code("""
