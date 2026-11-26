@@ -16,10 +16,6 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.objects.DetectedObject
-import com.google.mlkit.vision.objects.ObjectDetection
-import com.google.mlkit.vision.objects.defaults.ObjectDetectorOptions
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
@@ -168,106 +164,48 @@ class IndoorNavigationActivity : BaseAccessibilityActivity() {
         }, ContextCompat.getMainExecutor(this))
     }
     
+    /** Wayfinder's own detector (stairs, curbs, holes, floor clutter...). Made on the camera thread. */
+    private var detector: FallRiskDetector? = null
+
     private inner class IndoorFeatureAnalyzer : ImageAnalysis.Analyzer {
         private var lastAnalysisTimestamp = 0L
-        private val ANALYSIS_INTERVAL = 1000L // 1 second between analyses
-        
-        // Set up the object detector options
-        private val options = ObjectDetectorOptions.Builder()
-            .setDetectorMode(ObjectDetectorOptions.STREAM_MODE)
-            .enableClassification()  // Enable classification
-            .enableMultipleObjects() // Enable multiple object detection
-            .build()
-        
-        private val objectDetector = ObjectDetection.getClient(options)
-        
+        private val ANALYSIS_INTERVAL = 500L
+
         override fun analyze(imageProxy: ImageProxy) {
-            val currentTimestamp = System.currentTimeMillis()
-            
-            if (currentTimestamp - lastAnalysisTimestamp >= ANALYSIS_INTERVAL) {
-                val mediaImage = imageProxy.image
-                if (mediaImage != null && isNavigating) {
-                    val image = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
-                    
-                    // Process the image with object detector
-                    objectDetector.process(image)
-                        .addOnSuccessListener { detectedObjects ->
-                            if (detectedObjects.isEmpty()) {
-                                // Don't update UI if no objects are found to avoid flickering
-                            } else {
-                                processDetectedIndoorFeatures(detectedObjects)
-                            }
-                            
-                            lastAnalysisTimestamp = currentTimestamp
-                        }
-                        .addOnFailureListener { e ->
-                            Toast.makeText(this@IndoorNavigationActivity, "Object detection failed: ${e.message}", Toast.LENGTH_SHORT).show()
-                        }
-                        .addOnCompleteListener {
-                            imageProxy.close()
-                        }
-                } else {
-                    imageProxy.close()
-                }
-            } else {
+            val now = System.currentTimeMillis()
+            try {
+                if (!isNavigating || now - lastAnalysisTimestamp < ANALYSIS_INTERVAL) return
+                lastAnalysisTimestamp = now
+                val d = detector ?: FallRiskDetector(this@IndoorNavigationActivity).also { detector = it }
+                val risks = d.detect(imageProxy).filter { it.isFallRisk || it.label == "chair" }
+                if (risks.isNotEmpty()) runOnUiThread { processDetectedIndoorFeatures(risks) }
+            } catch (e: Exception) {
+                runOnUiThread { Toast.makeText(this@IndoorNavigationActivity, "Detection failed: ${e.message}", Toast.LENGTH_SHORT).show() }
+            } finally {
                 imageProxy.close()
             }
         }
-        
-        private fun processDetectedIndoorFeatures(detectedObjects: List<DetectedObject>) {
-            // Look for indoor features in the detected objects
-            val detectedFeatures = mutableListOf<String>()
-            
-            for (detectedObject in detectedObjects) {
-                // Get all labels for this object
-                for (label in detectedObject.labels) {
-                    val objectName = label.text.lowercase()
-                    
-                    // Check if this object matches any indoor feature
-                    for ((featureType, keywords) in indoorFeatures) {
-                        if (keywords.any { keyword -> objectName.contains(keyword) }) {
-                            detectedFeatures.add(featureType)
-                            break
-                        }
-                    }
-                }
-            }
-            
-            // Update the UI with detected features
-            if (detectedFeatures.isNotEmpty()) {
-                val featuresText = detectedFeatures.joinToString(", ")
-                val resultText = getString(R.string.indoor_features_detected, featuresText)
-                indoorNavigationStatusTextView.text = resultText
-                
-                // Check if we should announce a feature
-                val currentTime = System.currentTimeMillis()
-                if (currentTime - lastAnnouncementTime >= ANNOUNCEMENT_INTERVAL) {
-                    // Get the first detected feature
-                    val featureToAnnounce = detectedFeatures.first()
-                    
-                    // Only announce if it's different from the last announced feature
-                    if (featureToAnnounce != lastAnnouncedFeature) {
-                        // Announce the feature
-                        val announcement = when (featureToAnnounce) {
-                            "door" -> getString(R.string.door_detected)
-                            "stairs" -> getString(R.string.stairs_detected)
-                            "elevator" -> getString(R.string.elevator_detected)
-                            "hallway" -> getString(R.string.hallway_detected)
-                            "room" -> getString(R.string.room_detected)
-                            else -> getString(R.string.indoor_feature_detected, featureToAnnounce)
-                        }
-                        
-                        speak(announcement)
-                        vibrate(200)
-                        
-                        lastAnnouncedFeature = featureToAnnounce
-                        lastAnnouncementTime = currentTime
-                    }
-                }
+
+        private fun processDetectedIndoorFeatures(risks: List<FallRiskDetector.Detection>) {
+            // Stairs first, then whatever is closest (biggest in the picture)
+            val sorted = risks.sortedWith(compareByDescending<FallRiskDetector.Detection> { it.label == "stairs" }
+                .thenByDescending { it.box.width() * it.box.height() })
+            indoorNavigationStatusTextView.text = getString(R.string.indoor_features_detected, sorted.map { it.label }.distinct().joinToString(", "))
+
+            val top = sorted.first()
+            val currentTime = System.currentTimeMillis()
+            // Repeat the same warning only every 5 s; a new hazard is said right away
+            if (top.label != lastAnnouncedFeature || currentTime - lastAnnouncementTime >= ANNOUNCEMENT_INTERVAL) {
+                val announcement = if (top.label == "stairs") getString(R.string.stairs_detected, top.side, top.nearness)
+                                   else getString(R.string.indoor_feature_detected, "${top.label} ${top.side}, ${top.nearness}")
+                speak(announcement)
+                vibrate(if (top.label == "stairs" || top.nearness == "close") 400 else 200)
+                lastAnnouncedFeature = top.label
+                lastAnnouncementTime = currentTime
             }
         }
     }
-    
+
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == CAMERA_PERMISSION_CODE) {
@@ -282,6 +220,7 @@ class IndoorNavigationActivity : BaseAccessibilityActivity() {
     
     override fun onDestroy() {
         super.onDestroy()
+        cameraExecutor.execute { detector?.close(); detector = null }
         cameraExecutor.shutdown()
     }
 }

@@ -1,0 +1,23 @@
+stairs
+curb
+hole
+manhole
+pole
+trash can
+cone
+plant pot
+chair
+bench
+fence
+bike rack
+fire hydrant
+electrical box
+bag
+ball
+skateboard
+person
+animal
+bicycle
+vehicle
+tree
+crosswalk

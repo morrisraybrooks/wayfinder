@@ -20,10 +20,6 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.objects.DetectedObject
-import com.google.mlkit.vision.objects.ObjectDetection
-import com.google.mlkit.vision.objects.defaults.ObjectDetectorOptions
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import kotlin.math.abs
@@ -215,113 +211,44 @@ class NavigationAssistActivity : BaseAccessibilityActivity(), SensorEventListene
         }, ContextCompat.getMainExecutor(this))
     }
     
+    /** Wayfinder's own detector (stairs, curbs, holes, floor clutter...). Made on the camera thread. */
+    private var detector: FallRiskDetector? = null
+
     private inner class NavigationAnalyzer : ImageAnalysis.Analyzer {
         private var lastAnalysisTimestamp = 0L
         private val ANALYSIS_INTERVAL = 500L // 0.5 seconds between analyses
-        
-        // Set up the object detector options
-        private val options = ObjectDetectorOptions.Builder()
-            .setDetectorMode(ObjectDetectorOptions.STREAM_MODE)
-            .enableClassification()  // Enable classification
-            .enableMultipleObjects() // Enable multiple object detection
-            .build()
-        
-        private val objectDetector = ObjectDetection.getClient(options)
-        
+
         override fun analyze(imageProxy: ImageProxy) {
-            val currentTimestamp = System.currentTimeMillis()
-            
-            if (currentTimestamp - lastAnalysisTimestamp >= ANALYSIS_INTERVAL) {
-                val mediaImage = imageProxy.image
-                if (mediaImage != null && isNavigating) {
-                    val image = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
-                    
-                    // Process the image with object detector
-                    objectDetector.process(image)
-                        .addOnSuccessListener { detectedObjects ->
-                            if (detectedObjects.isNotEmpty()) {
-                                processDetectedObjects(detectedObjects)
-                            }
-                            
-                            lastAnalysisTimestamp = currentTimestamp
-                        }
-                        .addOnFailureListener { e ->
-                            Toast.makeText(this@NavigationAssistActivity, "Object detection failed: ${e.message}", Toast.LENGTH_SHORT).show()
-                        }
-                        .addOnCompleteListener {
-                            imageProxy.close()
-                        }
-                } else {
-                    imageProxy.close()
-                }
-            } else {
+            val now = System.currentTimeMillis()
+            try {
+                if (!isNavigating || now - lastAnalysisTimestamp < ANALYSIS_INTERVAL) return
+                lastAnalysisTimestamp = now
+                val d = detector ?: FallRiskDetector(this@NavigationAssistActivity).also { detector = it }
+                val found = d.detect(imageProxy).filter { it.score > 0.45f }
+                if (found.isNotEmpty()) runOnUiThread { processDetectedObjects(found) }
+            } catch (e: Exception) {
+                runOnUiThread { Toast.makeText(this@NavigationAssistActivity, "Object detection failed: ${e.message}", Toast.LENGTH_SHORT).show() }
+            } finally {
                 imageProxy.close()
             }
         }
-        
-        private fun processDetectedObjects(detectedObjects: List<DetectedObject>) {
-            // Update the detected obstacles map
-            val currentObstacles = mutableMapOf<String, Float>()
-            
-            for (detectedObject in detectedObjects) {
-                // Get the highest confidence label for this object
-                val highestConfidenceLabel = detectedObject.labels.maxByOrNull { it.confidence }
-                
-                if (highestConfidenceLabel != null && highestConfidenceLabel.confidence > 0.5) {
-                    val label = highestConfidenceLabel.text
-                    
-                    // Calculate approximate distance based on bounding box size
-                    // This is a very rough estimate - in a real app, you'd use depth sensing
-                    val boundingBox = detectedObject.boundingBox
-                    val objectWidth = boundingBox.width().toFloat()
-                    val objectHeight = boundingBox.height().toFloat()
-                    val imageWidth = previewView.width.toFloat()
-                    val imageHeight = previewView.height.toFloat()
-                    
-                    // Rough distance estimate based on object size relative to screen
-                    val sizeRatio = (objectWidth / imageWidth + objectHeight / imageHeight) / 2
-                    val estimatedDistance = 1 / sizeRatio * 2 // Very rough approximation
-                    
-                    // Limit to reasonable values and round to one decimal place
-                    val clampedDistance = (estimatedDistance.coerceIn(0.5f, 10.0f) * 10).toInt() / 10.0f
-                    
-                    // Store in current obstacles map
-                    currentObstacles[label] = clampedDistance
-                }
+
+        private fun processDetectedObjects(found: List<FallRiskDetector.Detection>) {
+            val rank = mapOf("close" to 0, "medium" to 1, "far" to 2)
+            navigationStatusTextView.text = found.joinToString("\n") { "${it.label}: ${it.side}, ${it.nearness}" }
+
+            val currentTime = System.currentTimeMillis()
+            if (currentTime - lastObstacleAnnouncementTime >= OBSTACLE_ANNOUNCEMENT_INTERVAL) {
+                // Fall risks beat everything; then the closest
+                val worst = found.minWith(compareBy<FallRiskDetector.Detection>({ if (it.isFallRisk) 0 else 1 }, { rank[it.nearness] }))
+                speak(getString(R.string.obstacle_warning, worst.label, "${worst.side}, ${worst.nearness}"))
+                vibrate(when (worst.nearness) { "close" -> 500L; "medium" -> 300L; else -> 100L })
+                lastObstacleAnnouncementTime = currentTime
             }
-            
-            // Update the UI with detected obstacles
-            if (currentObstacles.isNotEmpty()) {
-                val obstacleText = currentObstacles.entries.joinToString("\n") { 
-                    "${it.key}: ${it.value} meters" 
-                }
-                navigationStatusTextView.text = obstacleText
-                
-                // Check if we should announce obstacles
-                val currentTime = System.currentTimeMillis()
-                if (currentTime - lastObstacleAnnouncementTime >= OBSTACLE_ANNOUNCEMENT_INTERVAL) {
-                    // Find the closest obstacle
-                    val closestObstacle = currentObstacles.minByOrNull { it.value }
-                    
-                    if (closestObstacle != null) {
-                        // Announce the closest obstacle
-                        val obstacleMessage = getString(R.string.obstacle_warning, closestObstacle.key, closestObstacle.value)
-                        speak(obstacleMessage)
-                        
-                        // Vibrate with intensity based on distance
-                        val vibrationDuration = (100 + (500 / closestObstacle.value).toInt()).coerceIn(100, 500)
-                        vibrate(vibrationDuration.toLong())
-                        
-                        lastObstacleAnnouncementTime = currentTime
-                    }
-                }
-            }
-            
-            // Update the detected obstacles map
-            detectedObstacles = currentObstacles
+            detectedObstacles = found.associate { it.label to (rank[it.nearness]!! + 1).toFloat() }.toMutableMap()
         }
     }
-    
+
     // Sensor event handling for orientation
     override fun onSensorChanged(event: SensorEvent) {
         if (event.sensor === accelerometer) {
@@ -403,6 +330,7 @@ class NavigationAssistActivity : BaseAccessibilityActivity(), SensorEventListene
     
     override fun onDestroy() {
         super.onDestroy()
+        cameraExecutor.execute { detector?.close(); detector = null }
         cameraExecutor.shutdown()
     }
 }

@@ -45,7 +45,7 @@
 
     <!-- Object Detection Activity -->
     <string name="object_detection_title">Object Detection</string>
-    <string name="object_detection_instructions">Point your camera at objects around you. The app will identify them and announce what it sees.</string>
+    <string name="object_detection_instructions">Point your camera ahead. The app will warn you about stairs, curbs, holes and things on the ground, and name what it sees.</string>
     <string name="start_detection_button">Start Detection</string>
     <string name="stop_detection_button">Stop Detection</string>
     <string name="no_objects_detected">No objects detected. Try pointing your camera at something else.</string>
@@ -56,9 +56,9 @@
     <string name="new_objects_detected">New objects detected: %1$s</string>
 
     <!-- Enhanced Object Detection Strings -->
-    <string name="object_close">%1$s close to you on your %2$s</string>
-    <string name="object_medium">%1$s at medium distance on your %2$s</string>
-    <string name="object_far">%1$s far away on your %2$s</string>
+    <string name="object_close">%1$s %2$s, close</string>
+    <string name="object_medium">%1$s %2$s, a few steps away</string>
+    <string name="object_far">%1$s %2$s, far</string>
     <string name="position_left">left</string>
     <string name="position_center">center</string>
     <string name="position_right">right</string>
@@ -79,7 +79,7 @@
     <string name="navigation_instructions">This feature will help you navigate your surroundings safely.</string>
     <string name="start_navigation_button">Start Navigation</string>
     <string name="stop_navigation_button">Stop Navigation</string>
-    <string name="obstacle_warning">Warning: %1$s %2$s meters ahead</string>
+    <string name="obstacle_warning">Warning: %1$s %2$s</string>
     <string name="navigation_started">Navigation started. I will alert you to obstacles.</string>
     <string name="navigation_stopped">Navigation stopped.</string>
     <string name="clear_path">Path is clear</string>
@@ -129,19 +129,19 @@
 
     <!-- Indoor Navigation Activity -->
     <string name="indoor_navigation_title">Indoor Navigation</string>
-    <string name="indoor_navigation_instructions">This feature helps you navigate indoor spaces by identifying doorways, stairs, and other features.</string>
+    <string name="indoor_navigation_instructions">This feature warns you about stairs and things on the floor you could trip over.</string>
     <string name="start_indoor_navigation_button">Start Indoor Navigation</string>
     <string name="stop_indoor_navigation_button">Stop Indoor Navigation</string>
     <string name="doorway_detected">Doorway detected approximately %1$s meters ahead</string>
-    <string name="stairs_detected">Stairs detected approximately %1$s meters ahead</string>
+    <string name="stairs_detected">Stairs %1$s, %2$s. Careful.</string>
     <string name="elevator_detected">Elevator detected approximately %1$s meters ahead</string>
     <string name="no_features_detected">No indoor features detected. Try moving around or pointing your camera in different directions.</string>
-    <string name="looking_for_indoor_features">Looking for doorways, stairs, and elevators…</string>
-    <string name="indoor_features_detected">Indoor features detected: %1$s</string>
+    <string name="looking_for_indoor_features">Looking for stairs and trip hazards…</string>
+    <string name="indoor_features_detected">Trip hazards: %1$s</string>
     <string name="door_detected">Door detected. Possible entrance or exit.</string>
     <string name="hallway_detected">Hallway detected.</string>
     <string name="room_detected">Room entrance detected.</string>
-    <string name="indoor_feature_detected">%1$s detected.</string>
+    <string name="indoor_feature_detected">%1$s</string>
 
     <!-- Public Transport Activity -->
     <string name="public_transport_title">Public Transport Assistant</string>

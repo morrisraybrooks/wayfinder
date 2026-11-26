@@ -16,10 +16,6 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.objects.DetectedObject
-import com.google.mlkit.vision.objects.ObjectDetection
-import com.google.mlkit.vision.objects.defaults.ObjectDetectorOptions
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
@@ -163,204 +159,99 @@ class ObjectDetectionActivity : BaseAccessibilityActivity() {
         var confidence: Float,
         var lastSeenTimestamp: Long,
         var consecutiveDetections: Int,
-        var boundingBox: android.graphics.Rect,
+        var box: android.graphics.RectF,
         var announced: Boolean = false,
         var isPriority: Boolean = false
     )
 
+    /** Wayfinder's own detector (stairs, curbs, holes, floor clutter...). Made on the camera thread. */
+    private var detector: FallRiskDetector? = null
+
     private inner class ObjectAnalyzer : ImageAnalysis.Analyzer {
         private var lastAnalysisTimestamp = 0L
-        private val ANALYSIS_INTERVAL = 1000L // 1 second between analyses for more responsive detection
-
-        // Set up the object detector options with improved settings
-        private val options = ObjectDetectorOptions.Builder()
-            .setDetectorMode(ObjectDetectorOptions.STREAM_MODE)
-            .enableClassification()  // Enable classification
-            .enableMultipleObjects() // Enable multiple object detection
-            .build()
-
-        private val objectDetector = ObjectDetection.getClient(options)
+        private val ANALYSIS_INTERVAL = 500L // twice a second
 
         // Track objects across frames for more stable detection
         private val trackedObjects = mutableMapOf<String, TrackedObject>()
 
-        // Priority objects that should be announced immediately
-        private val priorityObjects = setOf(
-            "person", "car", "bicycle", "motorcycle", "bus", "truck", "traffic light",
-            "fire hydrant", "stop sign", "dog", "cat", "stairs", "door", "elevator"
-        )
+        // Announced right away: fall risks plus moving things
+        private val priorityObjects = FallRiskDetector.FALL_RISKS + setOf("person", "vehicle", "bicycle", "animal")
 
         override fun analyze(imageProxy: ImageProxy) {
-            val currentTimestamp = System.currentTimeMillis()
-
-            if (currentTimestamp - lastAnalysisTimestamp >= ANALYSIS_INTERVAL) {
-                val mediaImage = imageProxy.image
-                if (mediaImage != null && isAnalyzing) {
-                    val image = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
-
-                    // Process the image with object detector
-                    objectDetector.process(image)
-                        .addOnSuccessListener { detectedObjects ->
-                            if (detectedObjects.isEmpty()) {
-                                detectedObjectsTextView.text = getString(R.string.no_objects_detected)
-                                // Don't speak this every time to avoid too much feedback
-                            } else {
-                                processDetectedObjects(detectedObjects)
-                            }
-
-                            lastAnalysisTimestamp = currentTimestamp
-                        }
-                        .addOnFailureListener { e ->
-                            Toast.makeText(this@ObjectDetectionActivity, "Object detection failed: ${e.message}", Toast.LENGTH_SHORT).show()
-                        }
-                        .addOnCompleteListener {
-                            imageProxy.close()
-                        }
-                } else {
-                    imageProxy.close()
+            val now = System.currentTimeMillis()
+            try {
+                if (!isAnalyzing || now - lastAnalysisTimestamp < ANALYSIS_INTERVAL) return
+                lastAnalysisTimestamp = now
+                val d = detector ?: FallRiskDetector(this@ObjectDetectionActivity).also { detector = it }
+                val found = d.detect(imageProxy)
+                runOnUiThread {
+                    if (found.isEmpty()) detectedObjectsTextView.text = getString(R.string.no_objects_detected)
+                    else processDetectedObjects(found)
                 }
-            } else {
+            } catch (e: Exception) {
+                runOnUiThread { Toast.makeText(this@ObjectDetectionActivity, "Object detection failed: ${e.message}", Toast.LENGTH_SHORT).show() }
+            } finally {
                 imageProxy.close()
             }
         }
 
-
-        private fun processDetectedObjects(detectedObjects: List<DetectedObject>) {
+        private fun processDetectedObjects(detected: List<FallRiskDetector.Detection>) {
             val currentTime = System.currentTimeMillis()
             val objectLabels = mutableListOf<String>()
-            val newObjects = mutableListOf<TrackedObject>()
             val objectsToAnnounce = mutableListOf<TrackedObject>()
 
-            // Mark all tracked objects as not seen in this frame
-            val objectsToRemove = mutableListOf<String>()
-            for ((label, trackedObject) in trackedObjects) {
-                // Remove objects that haven't been seen for 5 seconds
-                if (currentTime - trackedObject.lastSeenTimestamp > 5000) {
-                    objectsToRemove.add(label)
-                }
-            }
+            // Forget objects not seen for 5 seconds
+            trackedObjects.entries.removeAll { currentTime - it.value.lastSeenTimestamp > 5000 }
 
-            // Remove old objects
-            objectsToRemove.forEach { trackedObjects.remove(it) }
+            for (det in detected) {
+                val label = det.label
+                val isPriority = label in priorityObjects
+                val threshold = if (isPriority) 0.4f else 0.55f
+                if (det.score <= threshold) continue
+                objectLabels.add(label)
 
-            // Process newly detected objects
-            for (detectedObject in detectedObjects) {
-                // Get the highest confidence label for this object
-                val highestConfidenceLabel = detectedObject.labels.maxByOrNull { it.confidence }
-
-                if (highestConfidenceLabel != null) {
-                    val label = highestConfidenceLabel.text
-                    val confidence = highestConfidenceLabel.confidence
-
-                    // Use different confidence thresholds based on object type
-                    val confidenceThreshold = when {
-                        priorityObjects.contains(label.toLowerCase()) -> 0.4f // Lower threshold for important objects
-                        else -> 0.6f // Higher threshold for other objects to reduce false positives
+                val tracked = trackedObjects[label]
+                if (tracked != null) {
+                    tracked.confidence = det.score
+                    tracked.lastSeenTimestamp = currentTime
+                    tracked.consecutiveDetections++
+                    tracked.box = det.box
+                    if (tracked.consecutiveDetections >= 3 && !tracked.announced) {
+                        tracked.announced = true
+                        objectsToAnnounce.add(tracked)
                     }
-
-                    if (confidence > confidenceThreshold) {
-                        objectLabels.add(label)
-
-                        // Update tracked object or create a new one
-                        if (trackedObjects.containsKey(label)) {
-                            val trackedObject = trackedObjects[label]!!
-                            trackedObject.confidence = confidence
-                            trackedObject.lastSeenTimestamp = currentTime
-                            trackedObject.consecutiveDetections++
-                            trackedObject.boundingBox = detectedObject.boundingBox
-
-                            // If object has been consistently detected and not announced yet
-                            if (trackedObject.consecutiveDetections >= 3 && !trackedObject.announced) {
-                                trackedObject.announced = true
-                                objectsToAnnounce.add(trackedObject)
-                            }
-                        } else {
-                            // Create new tracked object
-                            val isPriority = priorityObjects.contains(label.toLowerCase())
-                            val newObject = TrackedObject(
-                                label = label,
-                                confidence = confidence,
-                                lastSeenTimestamp = currentTime,
-                                consecutiveDetections = 1,
-                                boundingBox = detectedObject.boundingBox,
-                                isPriority = isPriority
-                            )
-                            trackedObjects[label] = newObject
-                            newObjects.add(newObject)
-
-                            // Announce priority objects immediately
-                            if (isPriority) {
-                                newObject.announced = true
-                                objectsToAnnounce.add(newObject)
-                            }
-                        }
+                } else {
+                    val newObject = TrackedObject(label, det.score, currentTime, 1, det.box, isPriority = isPriority)
+                    trackedObjects[label] = newObject
+                    if (isPriority) {
+                        newObject.announced = true
+                        objectsToAnnounce.add(newObject)
                     }
                 }
             }
 
-            // Update the UI with all detected objects
             if (objectLabels.isNotEmpty()) {
-                val objectsText = objectLabels.joinToString(", ")
-                val resultText = getString(R.string.objects_detected, objectsText)
-                detectedObjectsTextView.text = resultText
-
-                // Announce objects with spatial information
-                if (objectsToAnnounce.isNotEmpty()) {
-                    announceObjectsWithLocation(objectsToAnnounce)
-                }
+                detectedObjectsTextView.text = getString(R.string.objects_detected, objectLabels.distinct().joinToString(", "))
+                if (objectsToAnnounce.isNotEmpty()) announceObjectsWithLocation(objectsToAnnounce)
             }
         }
 
         private fun announceObjectsWithLocation(objectsToAnnounce: List<TrackedObject>) {
-            // Sort objects by priority first, then by confidence
-            val sortedObjects = objectsToAnnounce.sortedWith(compareByDescending<TrackedObject> { it.isPriority }
-                .thenByDescending { it.confidence })
+            // Fall risks first, then other priority things, then by confidence; at most 3
+            val top = objectsToAnnounce.sortedWith(
+                compareByDescending<TrackedObject> { it.label in FallRiskDetector.FALL_RISKS }
+                    .thenByDescending { it.isPriority }
+                    .thenByDescending { it.confidence }).take(3)
 
-            // Limit to top 3 objects to avoid information overload
-            val topObjects = sortedObjects.take(3)
-
-            for (obj in topObjects) {
-                // Determine object position (left, center, right, etc.)
-                val position = getObjectPosition(obj.boundingBox)
-                val distance = estimateDistance(obj.boundingBox)
-
-                // Create announcement with position and distance
-                val announcement = when {
-                    distance == "close" -> getString(R.string.object_close, obj.label, position)
-                    distance == "medium" -> getString(R.string.object_medium, obj.label, position)
-                    else -> getString(R.string.object_far, obj.label, position)
+            for (obj in top) {
+                val det = FallRiskDetector.Detection(obj.label, obj.confidence, obj.box)
+                val announcement = when (det.nearness) {
+                    "close" -> getString(R.string.object_close, obj.label, det.side)
+                    "medium" -> getString(R.string.object_medium, obj.label, det.side)
+                    else -> getString(R.string.object_far, obj.label, det.side)
                 }
-
-                // Use QUEUE_ADD to announce multiple objects
                 speak(announcement, TextToSpeech.QUEUE_ADD)
-
-                // Add haptic feedback for close objects
-                if (distance == "close" && obj.isPriority) {
-                    vibrate(300)
-                }
-            }
-        }
-
-        private fun getObjectPosition(boundingBox: android.graphics.Rect): String {
-            val centerX = boundingBox.centerX()
-            val imageWidth = previewView.width
-
-            return when {
-                centerX < imageWidth / 3 -> getString(R.string.position_left)
-                centerX < 2 * imageWidth / 3 -> getString(R.string.position_center)
-                else -> getString(R.string.position_right)
-            }
-        }
-
-        private fun estimateDistance(boundingBox: android.graphics.Rect): String {
-            val boxArea = boundingBox.width() * boundingBox.height()
-            val imageArea = previewView.width * previewView.height
-            val areaRatio = boxArea.toFloat() / imageArea
-
-            return when {
-                areaRatio > 0.25 -> "close" // Object takes up more than 25% of the screen
-                areaRatio > 0.1 -> "medium" // Object takes up more than 10% of the screen
-                else -> "far"
+                if (det.isFallRisk || (det.nearness == "close" && obj.isPriority)) vibrate(300)
             }
         }
     }
@@ -379,6 +270,7 @@ class ObjectDetectionActivity : BaseAccessibilityActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        cameraExecutor.execute { detector?.close(); detector = null }
         cameraExecutor.shutdown()
     }
 }
